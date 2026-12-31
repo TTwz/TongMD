@@ -21,30 +21,74 @@ enum TokenStore {
         directory.appendingPathComponent("credentials.json")
     }
 
-    static func load() -> String {
+    private static func readJSON() -> [String: Any] {
         guard let data = try? Data(contentsOf: fileURL),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let token = json["githubToken"] as? String else {
-            return ""
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return [:]
         }
-        return token
+        return json
     }
 
-    @discardableResult
-    static func save(_ token: String) -> Bool {
+    private static func writeJSON(_ json: [String: Any]) -> Bool {
         let fileManager = FileManager.default
         do {
             try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
-            if token.isEmpty {
+            if json.isEmpty {
                 try? fileManager.removeItem(at: fileURL)
                 return true
             }
-            let json = try JSONSerialization.data(withJSONObject: ["githubToken": token], options: [.prettyPrinted])
-            try json.write(to: fileURL, options: [.atomic])
+            let data = try JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted])
+            try data.write(to: fileURL, options: [.atomic])
             try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
             return true
         } catch {
             return false
         }
+    }
+
+    /// 旧版全局 Token（保留用于读取已有配置和迁移）
+    static func load() -> String {
+        readJSON()["githubToken"] as? String ?? ""
+    }
+
+    @discardableResult
+    static func save(_ token: String) -> Bool {
+        var json = readJSON()
+        if token.isEmpty {
+            json.removeValue(forKey: "githubToken")
+        } else {
+            json["githubToken"] = token
+        }
+        return writeJSON(json)
+    }
+
+    /// 所有按笔记库保存的 Token：[笔记库绝对路径: Token]
+    static func loadAllVaultTokens() -> [String: String] {
+        guard let raw = readJSON()["vaultTokens"] as? [String: Any] else { return [:] }
+        return raw.compactMapValues { $0 as? String }
+    }
+
+    /// 读某个笔记库自己的 Token（没有单独配置时返回 nil）
+    static func load(vault path: String) -> String? {
+        loadAllVaultTokens()[path]
+    }
+
+    /// 保存某个笔记库自己的 Token；空字符串表示清除该库的 Token
+    @discardableResult
+    static func save(_ token: String, forVault path: String) -> Bool {
+        guard !path.isEmpty else { return save(token) }
+        var json = readJSON()
+        var tokens = (json["vaultTokens"] as? [String: Any])?.compactMapValues { $0 as? String } ?? [:]
+        if token.isEmpty {
+            tokens.removeValue(forKey: path)
+        } else {
+            tokens[path] = token
+        }
+        if tokens.isEmpty {
+            json.removeValue(forKey: "vaultTokens")
+        } else {
+            json["vaultTokens"] = tokens
+        }
+        return writeJSON(json)
     }
 }

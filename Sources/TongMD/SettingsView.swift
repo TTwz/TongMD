@@ -69,6 +69,11 @@ struct SettingsView: View {
                 }
 
                 Section("GitHub") {
+                    Text("仓库地址和 Token 按笔记库分别保存；在左下角或「最近打开的笔记库」切换笔记库时，下面的配置会跟着切换到对应库的 GitHub。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
                     TextField(
                         "仓库地址",
                         text: $model.repoURLString,
@@ -121,7 +126,7 @@ struct SettingsView: View {
                         .padding(.vertical, 4)
                     }
 
-                    Text("Token 存在 ~/Library/Application Support/TongMD/credentials.json（权限 600，仅当前用户可读），只在 clone/pull/push 时通过 http.extraheader 临时传给 git，不会写进 .git/config。改用文件是为了避开 ad-hoc 签名导致的钥匙串授权弹窗。")
+                    Text("Token 按笔记库存在 ~/Library/Application Support/TongMD/credentials.json（权限 600，仅当前用户可读），只在 clone/pull/push 时通过 http.extraheader 临时传给 git，不会写进 .git/config。改用文件是为了避开 ad-hoc 签名导致的钥匙串授权弹窗。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)

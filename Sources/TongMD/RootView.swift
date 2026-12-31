@@ -57,8 +57,9 @@ struct RootView: View {
             // 退出前把 debounce 里还没写盘的内容落掉
             model.flushPendingSave()
         }
-        // 白纸 / 米黄 / 护眼绿固定浅色，深色固定深色；跟随系统时为 nil
-        .preferredColorScheme(model.theme.preferredColorScheme)
+        // 主题统一由 AppModel.applyTheme() 设置 NSApp.appearance 驱动。
+        // 不要再叠一层 .preferredColorScheme：从深色切回「跟随系统」时，SwiftUI
+        // 对 nil 偏好的撤销不会立刻生效，会出现标题栏已变浅、侧栏和编辑器还停在深色。
     }
 }
 
@@ -87,9 +88,6 @@ struct SidebarView: View {
             } else {
                 VStack(spacing: 0) {
                     searchField
-                    if !model.tagCounts.isEmpty, !model.isSearchActive {
-                        tagsBar
-                    }
                     Divider()
                     if model.isSearchActive {
                         searchResultsList
@@ -102,17 +100,16 @@ struct SidebarView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
                 Divider()
-                HStack(spacing: 6) {
-                    Text(footerText)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Spacer()
+                Menu {
+                    vaultSwitcherMenu
+                } label: {
+                    vaultSwitcherLabel
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             }
+            .frame(height: 28)
             .background(.bar)
         }
         .toolbar {
@@ -188,87 +185,103 @@ struct SidebarView: View {
         }
     }
 
-    // MARK: - 标签
-
-    private var tagsBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                if model.activeTag != nil {
-                    tagChip("全部", active: false) { model.activeTag = nil }
-                }
-                ForEach(model.tagCounts.prefix(24)) { tag in
-                    let active = model.activeTag?.caseInsensitiveCompare(tag.name) == .orderedSame
-                    tagChip("#\(tag.name) \(tag.count)", active: active) {
-                        model.activeTag = active ? nil : tag.name
-                    }
-                }
-            }
-            .padding(.horizontal, 10)
-        }
-        .padding(.bottom, 7)
-    }
-
-    private func tagChip(_ label: String, active: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(label)
-                .font(.system(size: 11))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(
-                    Capsule().fill(active
-                        ? Color.accentColor.opacity(0.18)
-                        : Color(nsColor: .quaternaryLabelColor).opacity(0.35))
-                )
-                .foregroundStyle(active ? Color.accentColor : Color.secondary)
-        }
-        .buttonStyle(.plain)
-    }
-
     // MARK: - 列表
 
     private var notesList: some View {
-        List(selection: $model.sidebarSelection) {
-            if let tag = model.activeTag {
-                Section("标签 #\(tag)") {
-                    ForEach(model.taggedNotes) { note in
-                        Label(note.title, systemImage: note.iconName)
-                            .tag(note.url)
-                    }
-                }
-            } else {
+        ScrollViewReader { proxy in
+            List(selection: $model.sidebarSelection) {
                 vaultRow
                 ForEach(model.visibleNodes) { item in
                     NodeRow(node: item.node, depth: item.depth)
+                        .id(item.node.url)
                 }
             }
+            .listStyle(.sidebar)
+            // 空白处右键：在根目录新建
+            .contextMenu {
+                Button("新建笔记") { model.createNote(in: model.vaultURL) }
+                Button("新建文本文件") { model.createNote(in: model.vaultURL, fileExtension: "txt") }
+                Button("新建 SQL 文件") { model.createNote(in: model.vaultURL, fileExtension: "sql") }
+                Button("新建文件夹") { if let root = model.vaultURL { model.createFolder(in: root) } }
+                Divider()
+                Button("全部展开") { model.expandAllFolders() }
+                    .disabled(model.allFolders.isEmpty)
+                Button("全部收起") { model.collapseAllFolders() }
+                    .disabled(model.allFolders.isEmpty)
+            }
+            .onChange(of: model.sidebarScrollToken) { _, _ in
+                scrollSidebarIfNeeded(proxy)
+            }
+            .onAppear {
+                // 点搜索结果时侧栏是从“搜索结果”切回目录树的，onChange 不会触发，这里补一次
+                scrollSidebarIfNeeded(proxy)
+            }
         }
-        .listStyle(.sidebar)
-        // 空白处右键：在根目录新建
-        .contextMenu {
-            Button("新建笔记") { model.createNote(in: model.vaultURL) }
-            Button("新建文本文件") { model.createNote(in: model.vaultURL, fileExtension: "txt") }
-            Button("新建 SQL 文件") { model.createNote(in: model.vaultURL, fileExtension: "sql") }
-            Button("新建文件夹") { if let root = model.vaultURL { model.createFolder(in: root) } }
+    }
+
+    /// 把定位请求滚动到侧栏可见位置；请求取走即清空，避免切回目录树时反复跳
+    private func scrollSidebarIfNeeded(_ proxy: ScrollViewProxy) {
+        guard let target = model.takeSidebarScrollTarget() else { return }
+        // 等搜索结果切回目录树并完成布局后再滚；再补一次防止 List 懒加载还没建好行
+        DispatchQueue.main.async {
+            proxy.scrollTo(target, anchor: .center)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+            proxy.scrollTo(target, anchor: .center)
         }
     }
 
     /// 笔记库根目录：也是一个拖放目标
     private var vaultRow: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 5) {
             Image(systemName: "books.vertical")
-                .font(.system(size: 12))
+                .font(.system(size: 10.5, weight: .semibold))
                 .foregroundStyle(.secondary)
             Text(model.vaultURL?.lastPathComponent ?? "笔记库")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
                 .lineLimit(1)
             Spacer()
+            Button {
+                model.expandAllFolders()
+            } label: {
+                Image(systemName: "rectangle.expand.vertical")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 20, height: 18)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("全部展开文件夹")
+            .disabled(model.allFolders.isEmpty)
+
+            Button {
+                model.collapseAllFolders()
+            } label: {
+                Image(systemName: "rectangle.compress.vertical")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 20, height: 18)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("全部收起文件夹")
+            .disabled(model.allFolders.isEmpty)
         }
-        .padding(.vertical, 2)
+        .padding(.top, 5)
+        .padding(.bottom, 2)
+        .padding(.horizontal, 2)
         .contentShape(Rectangle())
         .contextMenu {
             Button("新建笔记") { model.createNote() }
             Button("新建文本文件") { model.createNote(fileExtension: "txt") }
             Button("新建 SQL 文件") { model.createNote(fileExtension: "sql") }
             Button("新建文件夹") { if let root = model.vaultURL { model.createFolder(in: root) } }
+            Divider()
+            Button("全部展开") { model.expandAllFolders() }
+                .disabled(model.allFolders.isEmpty)
+            Button("全部收起") { model.collapseAllFolders() }
+                .disabled(model.allFolders.isEmpty)
             Divider()
             Button("在 Finder 中显示") { if let root = model.vaultURL { model.revealInFinder(root) } }
         }
@@ -299,7 +312,7 @@ struct SidebarView: View {
                     ProgressView().controlSize(.mini)
                     Text("搜索中…")
                 } else {
-                    Text(model.searchResults.isEmpty ? "没有匹配的笔记" : "\(model.searchResults.count) 篇笔记")
+                    Text(searchSummary)
                 }
                 Spacer()
                 if !model.isSearching, !model.searchResults.isEmpty {
@@ -313,6 +326,42 @@ struct SidebarView: View {
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
+                    let terms = SearchEngine.terms(from: model.searchText)
+                    if !model.folderSearchResults.isEmpty {
+                        ForEach(model.folderSearchResults) { folder in
+                            Button {
+                                model.openFolderSearchResult(folder)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "folder")
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(.secondary)
+                                        Text(highlighted(folder.name, terms: terms))
+                                            .lineLimit(1)
+                                        Spacer(minLength: 4)
+                                        Text("\(folder.noteCount) 篇")
+                                            .font(.caption2)
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                    Text(highlighted(folder.relativePath, terms: terms))
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 5)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        if !model.searchResults.isEmpty {
+                            Divider()
+                                .padding(.vertical, 4)
+                        }
+                    }
                     ForEach(model.searchResults) { result in
                         Button {
                             model.openSearchResult(result.note)
@@ -325,7 +374,7 @@ struct SidebarView: View {
                                     Text(result.note.title)
                                         .lineLimit(1)
                                 }
-                                Text(highlighted(result.snippet, terms: SearchEngine.terms(from: model.searchText)))
+                                Text(highlighted(result.snippet, terms: terms))
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(2)
@@ -345,6 +394,16 @@ struct SidebarView: View {
                 }
             }
         }
+    }
+
+    private var searchSummary: String {
+        let folders = model.folderSearchResults.count
+        let notes = model.searchResults.count
+        if folders == 0 && notes == 0 { return "没有匹配的结果" }
+        var parts: [String] = []
+        if folders > 0 { parts.append("\(folders) 个文件夹") }
+        if notes > 0 { parts.append("\(notes) 篇笔记") }
+        return parts.joined(separator: " · ")
     }
 
     /// 把命中的关键词标出来，长 snippet 里也能一眼看到匹配位置
@@ -377,6 +436,68 @@ struct SidebarView: View {
             index = match.upperBound
         }
         return result
+    }
+
+    private var currentRepoLabel: String {
+        AppModel.shortRepoName(model.repoURLString)
+    }
+
+    /// 左下角：当前笔记库 + 对应 GitHub 仓库，点开直接切库/返回上一个
+    private var vaultSwitcherLabel: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "books.vertical")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+            Text(footerText)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: 4)
+            if !currentRepoLabel.isEmpty {
+                Text(currentRepoLabel)
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Image(systemName: "chevron.up.chevron.down")
+                .font(.system(size: 8, weight: .semibold))
+                .foregroundStyle(.tertiary)
+        }
+        .padding(.horizontal, 12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+    }
+
+    @ViewBuilder
+    private var vaultSwitcherMenu: some View {
+        Section("切换笔记库") {
+            ForEach(model.recentVaults, id: \.self) { path in
+                Button {
+                    model.openRecentVault(path)
+                } label: {
+                    let name = URL(fileURLWithPath: path).lastPathComponent
+                    let repo = model.githubRepoLabel(forVaultPath: path)
+                    let title = repo.isEmpty ? name : "\(name) · \(repo)"
+                    if path == model.vaultPath {
+                        Label(title, systemImage: "checkmark")
+                    } else {
+                        Text(title)
+                    }
+                }
+            }
+        }
+        Divider()
+        Button("打开其他文件夹…") { model.pickVaultFolder() }
+        Button("返回上一个笔记库") { model.goBackVault() }
+            .disabled(!model.canGoBackVault)
+        Button("GitHub 设置…") { model.showSettings = true }
+        Divider()
+        Button("在 Finder 中显示") {
+            if let url = model.vaultURL { model.revealInFinder(url) }
+        }
+        .disabled(model.vaultURL == nil)
     }
 
     private var footerText: String {
@@ -449,7 +570,7 @@ struct NodeRow: View {
     var depth: Int = 0
     @EnvironmentObject private var model: AppModel
 
-    private var indent: CGFloat { CGFloat(depth) * 14 }
+    private var indent: CGFloat { CGFloat(depth) * 18 }
 
     private var isExpanded: Binding<Bool> {
         Binding(
@@ -478,29 +599,34 @@ struct NodeRow: View {
     }
 
     private var folderLabel: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 6) {
             Button {
-                isExpanded.wrappedValue.toggle()
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    isExpanded.wrappedValue.toggle()
+                }
             } label: {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
                     .rotationEffect(.degrees(isExpanded.wrappedValue ? 90 : 0))
-                    .frame(width: 12, height: 16)
+                    .frame(width: 14, height: 22)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help(isExpanded.wrappedValue ? "折叠" : "展开")
 
-            Image(systemName: "folder")
-                .font(.system(size: 12))
+            Image(systemName: "folder.fill")
+                .font(.system(size: 12.5))
                 .foregroundStyle(.secondary)
+                .frame(width: 16)
             Text(node.name)
+                .font(.system(size: 13, weight: .medium))
                 .lineLimit(1)
+                .help(node.name)
             Spacer(minLength: 0)
         }
-        .frame(minHeight: 20)
-        .padding(.vertical, 1)
+        .frame(minHeight: 26)
+        .padding(.vertical, 2)
         .contentShape(Rectangle())
         .simultaneousGesture(TapGesture().onEnded {
             let modifiers = NSApp.currentEvent?.modifierFlags ?? []
@@ -525,11 +651,17 @@ struct NodeRow: View {
 
     private var noteLabel: some View {
         HStack(spacing: 6) {
+            // 占位对齐文件夹前的箭头列，让同级的文件和文件夹图标排在同一列
+            Color.clear
+                .frame(width: 14, height: 1)
             Image(systemName: node.iconName)
-                .font(.system(size: 12))
+                .font(.system(size: 12.5))
                 .foregroundStyle(.secondary)
+                .frame(width: 16)
             Text(node.title)
+                .font(.system(size: 13))
                 .lineLimit(1)
+                .help(node.title)
 
             if node.isImage {
                 Spacer(minLength: 4)
@@ -541,7 +673,8 @@ struct NodeRow: View {
                     .help(model.referencedImageNames.contains(node.name) ? "有文档引用" : "没有文档引用")
             }
         }
-        .padding(.vertical, 1)
+        .frame(minHeight: 26)
+        .padding(.vertical, 2)
         .tag(node.url)
         .contentShape(Rectangle())
         .simultaneousGesture(TapGesture().onEnded {
@@ -774,9 +907,11 @@ struct EditorPane: View {
                         Text(model.branch)
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                        .lineLimit(1)
                     }
                 }
+                // 和下方的标签栏、格式条留出同样的左边距，别贴着侧栏分隔线
+                .padding(.leading, 10)
             }
             ToolbarItem(placement: .principal) {
                 Picker("模式", selection: $model.mode) {
@@ -996,9 +1131,10 @@ struct StatusBar: View {
                     .foregroundStyle(.tertiary)
             }
             .font(.caption)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 5)
+            .padding(.horizontal, 12)
+            .frame(height: 27)
             .background(.bar)
         }
+        .frame(height: 28)
     }
 }

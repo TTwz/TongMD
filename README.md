@@ -9,9 +9,9 @@ macOS 上的 Markdown 笔记 App：笔记就是文件夹里的 `.md` / `.txt` �
 ## 现在能做什么
 
 - **编辑器**：Markdown 语法高亮、格式条与快捷键、`[[` 双链补全、模板、字号 11–24pt
-- **搜索**：SQLite FTS5 中文索引，支持 `tag:` / `folder:` / `before:` / `after:` 操作符
+- **搜索**：SQLite FTS5 中文索引，支持 `tag:` / `folder:` / `before:` / `after:` 操作符，也能直接搜文件夹
 - **链接**：重命名或移动时自动改写引用，断链检查
-- **组织**：目录树、多选拖拽、标签页、大纲、标签栏、每日笔记、快速记录
+- **组织**：目录树、多选拖拽、标签页、大纲、每日笔记、快速记录
 - **附件**：统一存到笔记库根目录 `assets/`，可预览、可一键整理迁移
 - **Git**：本地优先，手动/自动同步、冲突面板、版本历史、导出 HTML / PDF
 - **纯文本**：`.txt` 按原文编辑与预览，不做 Markdown 解析
@@ -23,12 +23,14 @@ macOS 上的 Markdown 笔记 App：笔记就是文件夹里的 `.md` / `.txt` �
 只依赖 Command Line Tools（不需要完整 Xcode、不需要开发者账号）：
 
 ```bash
-./scripts/build-app.sh          # release，产物 build/TongMD.app
+./scripts/build-app.sh          # release 本地验证版，产物 build/TongMD Dev.app
 ./scripts/build-app.sh debug    # debug，自检可用
-open build/TongMD.app
+open "build/TongMD Dev.app"
 
-./scripts/build-dmg.sh          # 打包可安装的 build/TongMD-<版本>.dmg
+./scripts/build-dmg.sh          # 正式版 TongMD.app → 打包可安装的 build/TongMD-<版本>.dmg
 ```
+
+本地验证版叫 **TongMD Dev**（Bundle ID `dev.tong.TongMD.dev`），和装进 Applications 的正式版 TongMD 在 Dock、菜单栏、Finder 里都能分开，偏好设置也各存各的；DMG 里的正式版仍叫 TongMD（`dev.tong.TongMD`）。需要单独构建正式名可以直接 `./scripts/build-app.sh release --official`。
 
 `build-dmg.sh` 会重新构建 release、组装「App + Applications 快捷方式」、压缩成 UDZO 映像，然后自动挂载做一次冒烟检查（应用在不在、图标在不在、签名能不能过），最后打印 SHA-256。
 
@@ -57,6 +59,8 @@ Token 建议用 fine-grained PAT，只勾选目标仓库的 `Contents: Read and 
 - **随时切换**：`⌘O` 或「文件 → 打开笔记库…」选另一个文件夹。切换前会先把当前笔记没保存的输入写回原文件；旧库的标签页、选区和导航历史会清空，不会串到新库。
 - **返回上一个笔记库**：`⇧⌘[`，或「文件 → 返回上一个笔记库」，可以连续返回。
 - **最近打开的笔记库**：「文件 → 最近打开的笔记库」列出最近 10 个，最新在前，当前库带 ✓。
+- **左下角快捷切换**：点侧栏底部的当前笔记库（显示「文件夹 · 篇数」和对应 GitHub 仓库名）直接弹出切换菜单，可切到最近库、返回上一个库、打开其他文件夹或进 GitHub 设置。
+- **GitHub 配置跟着库走**：每个笔记库单独保存仓库地址和 Token（存在 `credentials.json` 的 `vaultTokens` 里，权限 600）。切换后设置页、验证连接、同步、自动提交/同步都使用当前库的配置；旧版全局配置在首次升级时归到当时的笔记库，不会串给新库。
 - 下次启动仍会打开最后一次使用的库；不存在的最近目录会在切换时提示并移除。
 
 ## Token 怎么拿
@@ -136,6 +140,7 @@ Token 会在使用前校验格式（必须以 `ghp_` / `github_pat_` 等开头�
 
 侧栏就是笔记库的目录树，目录在前、笔记在后，点目录名展开/收起。
 
+- **全部展开 / 全部收起**：侧栏笔记库标题行右侧的两个小按钮，或右键侧栏空白处 / 根目录、菜单「视图 → 全部展开文件夹 / 全部收起文件夹」。
 - **新建文件夹**：`⇧⌘N`、工具栏 `+`，或在**任何地方右键**（空白处 / 笔记 / 文件夹）都有「新建文件夹」。位置规则固定为：右键的文件夹 > 当前选中的文件夹 > 笔记库根目录，弹窗里会写着「将创建在 …」。
 - **移动**：直接把笔记（或整个文件夹）拖到目标目录上，拖到哪个目录哪个目录会**高亮**；根目录那一行也是拖放目标。也可以右键 →「移动到」→ 选目录。
 - **多选**：⌘ 点击或 ⇧ 点击选多个（文件夹和笔记可以混选）。选中多个后**拖动其中任意一个，整批都会跟着走**，右键「移动到」同理。
@@ -191,7 +196,7 @@ Token 会在使用前校验格式（必须以 `ghp_` / `github_pat_` 等开头�
 
 **表格与任务清单**：预览支持 Markdown 表格；`- [ ]` / `- [x]` 渲染成复选框，**点击会直接写回源文件**（不需要切到编辑模式）。
 
-**标签**：正文里写 `#标签`，侧栏搜索框下方会出现标签栏（带引用计数），点一下只看这个标签下的笔记，再点「全部」取消。标题和代码块里的 `#` 不会被误认。
+**标签（仅用于搜索）**：正文里写 `#标签`，可以在搜索框用 `tag:知识库` 筛选笔记；侧栏不再显示自动提取的标签快速筛选行。标题、代码块、URL 锚点和 `#FF7100` / `#fff` 这类十六进制颜色码不会被误认成标签。
 
 **⌘P 快速切换**：按标题模糊匹配，输入片段即可，回车打开第一条。
 
@@ -223,6 +228,8 @@ Token 会在使用前校验格式（必须以 `ghp_` / `github_pat_` 等开头�
 - `folder:项目` 只看路径包含 `项目` 的笔记
 - `before:2026-01-01` / `after:2025-01-01` 按修改时间过滤
 - 操作符可以和关键词组合：`tag:知识库 同步`
+
+**搜文件夹**：直接输入关键词时，除了笔记正文，还会按**文件夹名/相对路径**匹配文件夹（多关键词 AND、不区分大小写，名字命中排前面）。文件夹结果排在笔记结果上方，显示相对路径和文件夹内（含子目录）的笔记数。点文件夹结果或笔记结果都会清掉搜索、回到侧栏目录树，展开它的所有上级目录、选中并滚动到可见位置。带 `tag:` / `folder:` / `before:` / `after:` 过滤操作符时仍只筛笔记，不列文件夹。
 
 **大纲**：文档左侧常驻面板，工具栏 `sidebar.leading` 或 `⇧⌘O` 显示/隐藏（状态会记住）。点标题会**把该行顶到视口最上方**并高亮这一项（光标移动时高亮也会跟着走）；预览模式滚动预览到该标题。
 
@@ -311,7 +318,7 @@ Sources/TongMD/
 
 ```bash
 ./scripts/build-app.sh debug
-./build/TongMD.app/Contents/MacOS/TongMD --self-test
+"./build/TongMD Dev.app/Contents/MacOS/TongMD" --self-test
 ```
 
 会在 `.selftest/` 里建一个本地裸仓库，跑一遍：初始化、提交、推送、克隆、双端同步、冲突回退，外加 Markdown 渲染断言。不需要网络和 GitHub 账号。
@@ -320,10 +327,10 @@ Sources/TongMD/
 
 ```bash
 # 指定笔记库启动
-open -n build/TongMD.app --args --vault "$PWD/.demo-vault"
+open -n "build/TongMD Dev.app" --args --vault "$PWD/.demo-vault"
 
 # 离屏渲染界面截图，并断言「输入后预览确实增量更新了」
-./build/TongMD.app/Contents/MacOS/TongMD --vault "$PWD/.demo-vault" --snapshot /tmp/shot.png
+"./build/TongMD Dev.app/Contents/MacOS/TongMD" --vault "$PWD/.demo-vault" --snapshot /tmp/shot.png
 ```
 
 `--snapshot` 会输出整窗首帧 `shot.png` 和预览区 `shot-preview.png`，并打印预览 DOM 的长度变化；如果增量更新没生效会返回非 0。注意 `NSView.cacheDisplay` 抓不到 JS 更新后的 WKWebView 图层，所以预览必须用 WebKit 自己的 `takeSnapshot`。

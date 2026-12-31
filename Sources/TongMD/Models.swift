@@ -180,14 +180,7 @@ struct Backlink: Identifiable {
 }
 
 
-struct TagCount: Identifiable, Equatable {
-    var id: String { name }
-    let name: String
-    let count: Int
-}
-
-
-struct FileVersion: Identifiable, Equatable {
+struct FileVersion: Identifiable, Equatable, Sendable {
     let id: String
     let date: Date
     let message: String
@@ -196,7 +189,7 @@ struct FileVersion: Identifiable, Equatable {
 }
 
 
-struct ConflictFile: Identifiable, Equatable {
+struct ConflictFile: Identifiable, Equatable, Sendable {
     var id: String { path }
     let path: String
     let localText: String

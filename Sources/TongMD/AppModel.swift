@@ -7,9 +7,12 @@ import WebKit
 final class AppModel: ObservableObject {
 
     private enum Keys {
+        /// 旧版全局仓库地址，只用于升级时迁移到当前笔记库
         static let repo = "repoURL"
         static let vault = "vaultPath"
         static let recentVaults = "recentVaults"
+        /// 每个笔记库各自的 GitHub 仓库地址（路径 → 仓库地址）
+        static let vaultRepoURLs = "vaultRepoURLs"
         static let autoCommit = "autoCommit"
         static let autoSync = "autoSync"
         static let dailyTemplate = "dailyTemplate"
@@ -20,28 +23,42 @@ final class AppModel: ObservableObject {
         static let theme = "paperTheme"
     }
 
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
 
     // MARK: - 设置
 
     @Published var repoURLString: String = "" {
-        didSet { defaults.set(repoURLString, forKey: Keys.repo) }
+        didSet {
+            guard !isLoadingVaultConfig, let path = vaultPath else { return }
+            vaultRepoURLs[path] = repoURLString
+            if !transientVault { defaults.set(vaultRepoURLs, forKey: Keys.vaultRepoURLs) }
+        }
     }
     @Published var token: String = "" {
         didSet {
+            guard !isLoadingVaultConfig, let path = vaultPath else { return }
             // 粘贴进来的可能是十六进制字符串，存之前就还原掉
             let normalized = Self.normalizeToken(token)
             if normalized.wasHex, normalized.value != token {
                 token = normalized.value
                 // didSet 不会因为内部赋值再次触发，这里补上落盘
-                _ = TokenStore.save(normalized.value)
+                saveToken(normalized.value, forVault: path)
                 return
             }
-            if !TokenStore.save(token) {
-                alertMessage = "Token 没能保存到本机配置（~/Library/Application Support/TongMD），检查一下目录权限。"
-            }
+            saveToken(token, forVault: path)
         }
     }
+    private func saveToken(_ value: String, forVault path: String) {
+        vaultTokens[path] = value
+        if !transientVault, !TokenStore.save(value, forVault: path) {
+            alertMessage = "Token 没能保存到本机配置（~/Library/Application Support/TongMD），检查一下目录权限。"
+        }
+    }
+    /// 每个笔记库各自的 GitHub 仓库地址与 Token
+    private var vaultRepoURLs: [String: String] = [:]
+    private var vaultTokens: [String: String] = [:]
+    /// 切换笔记库时把配置装进 repoURLString / token，避免触发 didSet 写回错误的库
+    private var isLoadingVaultConfig = false
     @Published var autoCommit: Bool = true {
         didSet { defaults.set(autoCommit, forKey: Keys.autoCommit) }
     }
@@ -97,8 +114,6 @@ final class AppModel: ObservableObject {
     @Published private(set) var searchIndexBytes = 0
     @Published var brokenLinks: [BrokenLink] = []
     @Published var showBrokenLinks = false
-    @Published private(set) var tagCounts: [TagCount] = []
-    @Published var activeTag: String?
     @Published var showOutline: Bool = false {
         didSet { defaults.set(showOutline, forKey: Keys.showOutline) }
     }
@@ -155,6 +170,7 @@ final class AppModel: ObservableObject {
     @Published var mergeDraft = ""
     @Published var showMergeEditor = false
     private var conflictBranch = ""
+    private var conflictLoadGeneration = 0
 
     @Published var showHistory = false
     @Published var historyEntries: [FileVersion] = []
@@ -167,6 +183,8 @@ final class AppModel: ObservableObject {
     @Published var historyPreview = ""
     @Published var historyLoading = false
     @Published var historyNoteURL: URL?
+    private var historyOpenGeneration = 0
+    private var historyPreviewGeneration = 0
     @Published var showQuickSwitcher = false
     @Published var quickQuery = ""
     /// 被正文引用到的图片文件名（用于侧栏标识）
@@ -207,7 +225,12 @@ final class AppModel: ObservableObject {
         didSet { scheduleSearch() }
     }
     @Published private(set) var searchResults: [SearchResult] = []
+    /// 搜索里命中的文件夹（仅纯关键词搜索，带 tag:/folder:/日期过滤时不搜文件夹）
+    @Published private(set) var folderSearchResults: [FolderSearchResult] = []
     @Published private(set) var isSearching = false
+    /// 点文件夹搜索结果后，通知侧栏滚动到该目录
+    @Published private(set) var sidebarScrollURL: URL?
+    @Published private(set) var sidebarScrollToken = 0
     @Published private(set) var backlinks: [Backlink] = []
     @Published var searchFocusToken = 0
     /// 点了不存在的双链，等用户确认是否新建
@@ -278,7 +301,6 @@ final class AppModel: ObservableObject {
     private var lastPendingScanAt = Date.distantPast
     private let watcher = VaultWatcher()
     private var referenceRefreshTask: Task<Void, Never>?
-    private var tagRefreshTask: Task<Void, Never>?
     private var searchIndex: SearchIndex?
     private var reindexTask: Task<Void, Never>?
     private var autoSyncTask: Task<Void, Never>?
@@ -323,8 +345,8 @@ final class AppModel: ObservableObject {
 
     // MARK: - 生命周期
 
-    init(temporaryVault: URL? = nil) {
-        repoURLString = defaults.string(forKey: Keys.repo) ?? ""
+    init(temporaryVault: URL? = nil, defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         autoCommit = defaults.object(forKey: Keys.autoCommit) as? Bool ?? true
         autoSync = defaults.object(forKey: Keys.autoSync) as? Bool ?? true
         dailyTemplate = defaults.string(forKey: Keys.dailyTemplate) ?? Templates.defaultDaily
@@ -333,7 +355,13 @@ final class AppModel: ObservableObject {
         theme = PaperTheme(rawValue: defaults.string(forKey: Keys.theme) ?? "") ?? .system
         fontSize = defaults.object(forKey: Keys.fontSize) as? Double ?? 15
         showOutline = defaults.object(forKey: Keys.showOutline) as? Bool ?? false
-        token = TokenStore.load()
+
+        // 每个笔记库各自的 GitHub 配置；旧版只有一份全局 repoURL + Token
+        if let saved = defaults.dictionary(forKey: Keys.vaultRepoURLs) as? [String: String] {
+            vaultRepoURLs = saved
+        }
+        vaultTokens = TokenStore.loadAllVaultTokens()
+        let hasVaultConfigStore = defaults.object(forKey: Keys.vaultRepoURLs) != nil
         applyTheme()
 
         installClipboardShortcuts()
@@ -346,8 +374,15 @@ final class AppModel: ObservableObject {
         }
         if let launchVault, FileManager.default.fileExists(atPath: launchVault.path) {
             transientVault = true
-            vaultPath = launchVault.path
-            rememberRecentVault(launchVault.path)
+            let path = launchVault.standardizedFileURL.path
+            vaultPath = path
+            if !hasVaultConfigStore {
+                // --vault / 自检的临时库只在内存里沿用旧版全局配置，不落盘
+                vaultRepoURLs[path] = defaults.string(forKey: Keys.repo) ?? ""
+                vaultTokens[path] = TokenStore.load()
+            }
+            loadVaultConfig(for: path)
+            rememberRecentVault(path)
             reloadNotes()
             selection = notes.first?.url
             refreshBranch()
@@ -363,8 +398,19 @@ final class AppModel: ObservableObject {
         recentVaults = storedRecents
         if let path = defaults.string(forKey: Keys.vault),
            FileManager.default.fileExists(atPath: path) {
-            rememberRecentVault(path)
-            vaultPath = path
+            let normalized = URL(fileURLWithPath: path).standardizedFileURL.path
+            if !hasVaultConfigStore {
+                // 首次升级：把旧版全局 GitHub 配置归到当前笔记库，之后每个库各自独立
+                let legacyRepo = defaults.string(forKey: Keys.repo) ?? ""
+                let legacyToken = TokenStore.load()
+                vaultRepoURLs[normalized] = legacyRepo
+                vaultTokens[normalized] = legacyToken
+                defaults.set(vaultRepoURLs, forKey: Keys.vaultRepoURLs)
+                if !legacyToken.isEmpty { _ = TokenStore.save(legacyToken, forVault: normalized) }
+            }
+            rememberRecentVault(normalized)
+            vaultPath = normalized
+            loadVaultConfig(for: normalized)
             reloadNotes()
             selection = notes.first?.url
             refreshBranch()
@@ -383,13 +429,23 @@ final class AppModel: ObservableObject {
     func setVault(_ url: URL, recordHistory: Bool = true) {
         let target = url.standardizedFileURL
         let changing = vaultPath != target.path
-        if changing {
-            // 先把当前笔记还没落定的输入写回它自己的文件，再切库
-            flushPendingSave()
-        }
+        // 还没有库时在设置页预填的 GitHub 配置，跟着第一个库走
+        let carriedRepo = vaultPath == nil ? repoURLString : ""
+        let carriedToken = vaultPath == nil ? token : ""
+        // 先把当前笔记还没落定的输入写回它自己的文件，再切库
+        flushPendingSave()
         if changing, recordHistory, let current = vaultPath, current != target.path,
            vaultBackStack.last != current {
             vaultBackStack.append(current)
+        }
+        // 新库在配置表里没位置就先占一个空位，后续改动只写回自己的库
+        if vaultRepoURLs[target.path] == nil {
+            vaultRepoURLs[target.path] = carriedRepo
+            if !carriedToken.isEmpty { vaultTokens[target.path] = carriedToken }
+            if !transientVault {
+                defaults.set(vaultRepoURLs, forKey: Keys.vaultRepoURLs)
+                if !carriedToken.isEmpty { _ = TokenStore.save(carriedToken, forVault: target.path) }
+            }
         }
         rememberRecentVault(target.path)
         if changing {
@@ -399,17 +455,48 @@ final class AppModel: ObservableObject {
             navigationHistory = []
             collapsedFolders = []
             selectedAttachment = nil
-            activeTag = nil
             brokenLinks = []
             pendingWikiLink = nil
             pendingScrollRange = nil
             searchText = ""
+            branch = ""
+            pendingChanges = 0
+            syncState = .idle
         }
         vaultPath = target.path
+        loadVaultConfig(for: target.path)
         reloadNotes()
         selection = notes.first?.url
         refreshBranch()
         startWatching()
+    }
+
+    /// 把某个笔记库自己的 GitHub 配置装进界面绑定的属性（不触发写回）
+    private func loadVaultConfig(for path: String) {
+        isLoadingVaultConfig = true
+        defer { isLoadingVaultConfig = false }
+        repoURLString = vaultRepoURLs[path] ?? ""
+        token = vaultTokens[path] ?? ""
+    }
+
+    /// 某个笔记库对应的 GitHub 仓库短名（owner/repo）；没配置时返回空
+    func githubRepoLabel(forVaultPath path: String) -> String {
+        let remote = path == vaultPath ? repoURLString : (vaultRepoURLs[path] ?? "")
+        return Self.shortRepoName(remote)
+    }
+
+    nonisolated static func shortRepoName(_ remote: String) -> String {
+        var value = remote.trimmed
+        guard !value.isEmpty else { return "" }
+        if value.hasPrefix("git@github.com:") {
+            value = String(value.dropFirst("git@github.com:".count))
+        } else if let url = URL(string: value), url.host?.contains("github.com") == true {
+            value = url.path
+        } else {
+            return value
+        }
+        if value.hasSuffix(".git") { value = String(value.dropLast(4)) }
+        return value.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
     }
 
     /// 记住打开过的笔记库（最新在前，最多 10 个）；--vault 启动的临时库只记在内存里
@@ -517,7 +604,6 @@ final class AppModel: ObservableObject {
         lastReloadAt = Date()
         refreshContentCache()
         refreshReferencedImages()
-        refreshTags()
         scheduleReindex()
 
         if let selected = selection, !notes.contains(where: { $0.url == selected }) {
@@ -596,6 +682,17 @@ final class AppModel: ObservableObject {
     /// 所有文件夹（给「移动到」菜单用）
     var allFolders: [VaultNode] {
         Self.flatten(tree).filter { $0.isDirectory }
+    }
+
+    /// 侧栏：全部展开文件夹
+    func expandAllFolders() {
+        if !collapsedFolders.isEmpty { collapsedFolders = [] }
+    }
+
+    /// 侧栏：全部收起文件夹
+    func collapseAllFolders() {
+        let all = Set(allFolders.map(\.url))
+        if collapsedFolders != all { collapsedFolders = all }
     }
 
     // MARK: - 每日笔记与速记
@@ -961,12 +1058,14 @@ final class AppModel: ObservableObject {
         trashItem(url)
     }
 
-    /// 从搜索结果跳转：打开后滚动到第一处命中
+    /// 从搜索结果跳转：打开后滚动到第一处命中，并在侧栏树里定位到这篇笔记
     func openSearchResult(_ note: Note) {
+        let query = searchText.trimmed
         openNote(note.url)
-        if let range = Self.firstMatchRange(of: searchText.trimmed, in: text) {
+        if let range = Self.firstMatchRange(of: query, in: text) {
             pendingScrollRange = range
         }
+        revealInSidebar(note.url)
     }
 
     nonisolated static func firstMatchRange(of keyword: String, in text: String) -> NSRange? {
@@ -1159,6 +1258,8 @@ final class AppModel: ObservableObject {
                 index.replaceAll(documents)
             }.value
             refreshSearchIndexSize()
+            // 结构变化后索引是异步重建的：如果用户在重建完成前就输入了关键词，重跑一次当前搜索
+            if isSearchActive { scheduleSearch() }
         }
     }
 
@@ -1177,44 +1278,7 @@ final class AppModel: ObservableObject {
     func openQuickResult(_ note: Note) {
         showQuickSwitcher = false
         openNote(note.url)
-    }
-
-    var taggedNotes: [Note] {
-        guard let tag = activeTag else { return [] }
-        return notes.filter { note in
-            guard let text = contentCache[note.url]?.text else { return false }
-            return TagParser.tags(in: text).contains { $0.caseInsensitiveCompare(tag) == .orderedSame }
-        }
-    }
-
-    private func refreshTags() {
-        var counts: [String: Int] = [:]
-        var display: [String: String] = [:]
-        for note in notes {
-            guard let text = contentCache[note.url]?.text else { continue }
-            for tag in TagParser.tags(in: text) {
-                let key = tag.lowercased()
-                counts[key, default: 0] += 1
-                display[key] = tag
-            }
-        }
-        let sorted = counts.keys
-            .sorted { counts[$0]! > counts[$1]! }
-            .map { TagCount(name: display[$0] ?? $0, count: counts[$0]!) }
-        if sorted != tagCounts { tagCounts = sorted }
-        if let active = activeTag,
-           !tagCounts.contains(where: { $0.name.caseInsensitiveCompare(active) == .orderedSame }) {
-            activeTag = nil
-        }
-    }
-
-    private func scheduleTagRefresh() {
-        tagRefreshTask?.cancel()
-        tagRefreshTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 600_000_000)
-            guard !Task.isCancelled else { return }
-            self?.refreshTags()
-        }
+        revealInSidebar(note.url)
     }
 
     private func scheduleReferenceRefresh() {
@@ -1406,6 +1470,7 @@ final class AppModel: ObservableObject {
         let query = searchText.trimmed
         guard !query.isEmpty else {
             searchResults = []
+            folderSearchResults = []
             isSearching = false
             return
         }
@@ -1447,47 +1512,100 @@ final class AppModel: ObservableObject {
                     snippet: note.relativePath
                 )
             }
+            folderSearchResults = []
             isSearching = false
             return
         }
+
+        // 文件夹只在纯关键词搜索时参与；带 tag:/folder:/日期过滤时结果口径仍是只筛笔记
+        let searchingFolders = parsed.tags.isEmpty && parsed.folders.isEmpty
+            && parsed.before == nil && parsed.after == nil
+        let folderCandidates = searchingFolders ? allFolders : []
+        let folderNotes = notes
 
         searchTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 120_000_000)
             guard !Task.isCancelled else { return }
 
-            let results = await Task.detached(priority: .userInitiated) {
-                guard let index, index.documentCount > 0 else {
-                    return SearchEngine.search(query: searchTerms, in: documents)
-                }
+            let payload = await Task.detached(priority: .userInitiated) {
+                let folders = searchingFolders
+                    ? SearchEngine.searchFolders(searchTerms, in: folderCandidates, notes: folderNotes)
+                    : []
 
-                guard let hits = try? index.search(searchTerms) else {
-                    return SearchEngine.search(query: searchTerms, in: documents)
-                }
-
-                let byPath = Dictionary(
-                    uniqueKeysWithValues: documents.map { ($0.note.url.path, $0) }
-                )
-                let terms = SearchEngine.terms(from: searchTerms)
-
-                return hits.compactMap { hit -> SearchResult? in
-                    guard let document = byPath[hit.path] else { return nil }
-                    let offset = SearchEngine.firstMatchOffset(of: terms, in: document.text) ?? 0
-                    let matches = terms.reduce(0) {
-                        $0 + SearchEngine.occurrences(of: $1, in: document.text)
-                    }
-                    return SearchResult(
-                        note: document.note,
-                        score: Int(hit.score * 1000),
-                        matches: matches,
-                        snippet: SearchEngine.snippet(from: document.text, around: offset)
+                let notes: [SearchResult]
+                if let index, index.documentCount > 0, let hits = try? index.search(searchTerms) {
+                    let byPath = Dictionary(
+                        uniqueKeysWithValues: documents.map { ($0.note.url.path, $0) }
                     )
+                    let terms = SearchEngine.terms(from: searchTerms)
+                    notes = hits.compactMap { hit -> SearchResult? in
+                        guard let document = byPath[hit.path] else { return nil }
+                        let offset = SearchEngine.firstMatchOffset(of: terms, in: document.text) ?? 0
+                        let matches = terms.reduce(0) {
+                            $0 + SearchEngine.occurrences(of: $1, in: document.text)
+                        }
+                        return SearchResult(
+                            note: document.note,
+                            score: Int(hit.score * 1000),
+                            matches: matches,
+                            snippet: SearchEngine.snippet(from: document.text, around: offset)
+                        )
+                    }
+                } else {
+                    notes = SearchEngine.search(query: searchTerms, in: documents)
                 }
+                return (notes: notes, folders: folders)
             }.value
 
             guard !Task.isCancelled, let self, self.searchGeneration == generation else { return }
-            self.searchResults = results
+            self.searchResults = payload.notes
+            self.folderSearchResults = payload.folders
             self.isSearching = false
         }
+    }
+
+    /// 点文件夹搜索结果：展开它和所有上级，清掉搜索，回到树里选中这个文件夹
+    func openFolderSearchResult(_ folder: FolderSearchResult) {
+        revealInSidebar(folder.url, includeSelf: true)
+    }
+
+    /// 展开目标的所有上级目录（includeSelf 时连目标自身一起展开）。
+    /// collapsedFolders 里可能是未标准化的 URL，统一按标准路径过滤。
+    private func expandSidebarAncestors(of url: URL, includeSelf: Bool) {
+        let rootPath = vaultURL?.standardizedFileURL.path
+        var cursor = url.standardizedFileURL
+        if !includeSelf { cursor = cursor.deletingLastPathComponent() }
+
+        var expandPaths: Set<String> = []
+        while cursor.path != rootPath {
+            expandPaths.insert(cursor.path)
+            let parent = cursor.deletingLastPathComponent()
+            if parent.path == cursor.path { break }
+            cursor = parent
+        }
+        guard !expandPaths.isEmpty else { return }
+        collapsedFolders = collapsedFolders.filter {
+            !expandPaths.contains($0.standardizedFileURL.path)
+        }
+    }
+
+    /// 在侧栏树里定位某个笔记/文件夹：展开上级目录、退出搜索/标签过滤、选中并请求滚动到可见位置
+    func revealInSidebar(_ url: URL, includeSelf: Bool = false, clearSearch: Bool = true) {
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        expandSidebarAncestors(of: url, includeSelf: includeSelf)
+        if clearSearch {
+            if !searchText.isEmpty { searchText = "" }
+        }
+        sidebarSelection = [url]
+        sidebarScrollURL = url
+        sidebarScrollToken += 1
+    }
+
+    /// 侧栏视图取走一次滚动定位请求；取走后清空，避免之后切回目录树时又滚到旧位置
+    func takeSidebarScrollTarget() -> URL? {
+        guard let target = sidebarScrollURL else { return nil }
+        sidebarScrollURL = nil
+        return target
     }
 
     // MARK: - 双链
@@ -1649,7 +1767,6 @@ final class AppModel: ObservableObject {
             contentCache[url] = (loadedMTime, text)
             if isSearchActive { scheduleSearch() }
             scheduleReferenceRefresh()
-            scheduleTagRefresh()
             if let index = searchIndex, let note = currentNote {
                 let document = SearchIndex.Document(
                     path: note.url.path,
@@ -1902,7 +2019,8 @@ final class AppModel: ObservableObject {
         defer { isCommitting = false }
 
         let engine = GitEngine(token: token)
-        guard engine.isRepository(vault) else { return }
+        // git 检查一律放后台：自动提交可能和主线程里的其它 git 调用撞上同一把锁
+        guard (try? await Self.offMain { engine.isRepository(vault) }) ?? false else { return }
         do {
             let outcome = try await Self.offMain { try engine.commitIfNeeded("note: 更新笔记", in: vault) }
             if outcome.committed {
@@ -2062,15 +2180,6 @@ final class AppModel: ObservableObject {
 
     // MARK: - 版本历史
 
-    private func relativePath(_ url: URL, root: URL) -> String {
-        let base = root.standardizedFileURL.path
-        let full = url.standardizedFileURL.path
-        if full.hasPrefix(base + "/") {
-            return String(full.dropFirst(base.count + 1))
-        }
-        return url.lastPathComponent
-    }
-
     func openHistory() {
         openHistory(for: nil)
     }
@@ -2086,30 +2195,48 @@ final class AppModel: ObservableObject {
         }
 
         let engine = GitEngine(token: token)
-        guard engine.isRepository(vault), let root = engine.repoRoot(vault) else {
-            infoMessage = "当前笔记库还不是 git 仓库，暂时没有版本历史。"
-            return
-        }
+        historyOpenGeneration &+= 1
+        let generation = historyOpenGeneration
+        Task { [weak self] in
+            // 所有 git 调用都放到后台：主线程同步等 git 会和后台任务抢锁，最坏卡死界面
+            let entries = (try? await Self.offMain { () -> [FileVersion]? in
+                guard engine.isRepository(vault), let root = engine.repoRoot(vault) else { return nil }
+                let path = Self.relativePath(of: target, root: root)
+                return engine.fileLog(path, in: vault)
+            }) ?? nil
 
-        historyNoteURL = target
-        historyEntries = engine.fileLog(relativePath(target, root: root), in: vault)
-        historyPreview = ""
-        historySelection = historyEntries.first?.id
-        showHistory = true
-        if let hash = historySelection, historyPreview.isEmpty { loadHistoryPreview(hash) }
+            guard let self, self.historyOpenGeneration == generation, self.vaultURL == vault else { return }
+            guard let entries else {
+                self.infoMessage = "当前笔记库还不是 git 仓库，暂时没有版本历史。"
+                return
+            }
+            self.historyNoteURL = target
+            self.historyEntries = entries
+            self.historyPreview = ""
+            self.historySelection = entries.first?.id
+            self.showHistory = true
+            if let hash = self.historySelection, self.historyPreview.isEmpty {
+                self.loadHistoryPreview(hash)
+            }
+        }
     }
 
     func loadHistoryPreview(_ hash: String) {
         guard let note = historyNoteURL, let vault = vaultURL else { return }
         let engine = GitEngine(token: token)
-        guard let root = engine.repoRoot(vault) else { return }
-        let path = relativePath(note, root: root)
 
+        historyPreviewGeneration &+= 1
+        let generation = historyPreviewGeneration
         historyLoading = true
-        Task {
-            let text = try? await Self.offMain { try engine.fileContent(path, at: hash, in: vault) }
-            historyPreview = text ?? "（这个版本读不出来）"
-            historyLoading = false
+        Task { [weak self] in
+            let text = try? await Self.offMain { () -> String in
+                guard let root = engine.repoRoot(vault) else { throw GitError.notARepository }
+                let path = Self.relativePath(of: note, root: root)
+                return try engine.fileContent(path, at: hash, in: vault)
+            }
+            guard let self, self.historyPreviewGeneration == generation else { return }
+            self.historyPreview = text ?? "（这个版本读不出来）"
+            self.historyLoading = false
         }
     }
 
@@ -2118,17 +2245,22 @@ final class AppModel: ObservableObject {
               let hash = historySelection,
               let vault = vaultURL else { return }
         let engine = GitEngine(token: token)
-        guard let root = engine.repoRoot(vault) else { return }
-        let path = relativePath(note, root: root)
-
-        do {
-            try engine.restoreFile(path, from: hash, in: vault)
-            showHistory = false
-            reloadNotes()
-            if selection == note { loadSelected() }
-            infoMessage = "已恢复到 \(String(hash.prefix(7)))，保存后会作为新版本提交。"
-        } catch {
-            alertMessage = "恢复失败：\(error.localizedDescription)"
+        Task { [weak self] in
+            do {
+                try await Self.offMain {
+                    guard let root = engine.repoRoot(vault) else { throw GitError.notARepository }
+                    let path = Self.relativePath(of: note, root: root)
+                    try engine.restoreFile(path, from: hash, in: vault)
+                }
+                guard let self, self.vaultURL == vault else { return }
+                self.showHistory = false
+                self.reloadNotes()
+                if self.selection == note { self.loadSelected() }
+                self.infoMessage = "已恢复到 \(String(hash.prefix(7)))，保存后会作为新版本提交。"
+            } catch {
+                guard let self else { return }
+                self.alertMessage = "恢复失败：\(error.localizedDescription)"
+            }
         }
     }
 
@@ -2144,7 +2276,10 @@ final class AppModel: ObservableObject {
             // 等待期间切了库：这次自动同步作废，别把新库推到旧库的远端
             guard self.vaultURL == vault else { return }
             let engine = GitEngine(token: self.token)
-            guard engine.isRepository(vault), engine.remoteURL(vault) != nil else { return }
+            let canSync = (try? await Self.offMain {
+                engine.isRepository(vault) && engine.remoteURL(vault) != nil
+            }) ?? false
+            guard canSync, self.vaultURL == vault else { return }
             self.sync(silent: true)
         }
     }
@@ -2205,21 +2340,36 @@ final class AppModel: ObservableObject {
     func beginConflictResolution(paths: [String], branch: String) {
         guard let vault = vaultURL else { return }
         let engine = GitEngine(token: token)
-        guard let root = engine.repoRoot(vault) else { return }
-
         conflictBranch = branch
-        conflicts = paths.map { path in
-            let local = (try? String(
-                contentsOf: root.appendingPathComponent(path),
-                encoding: .utf8
-            )) ?? ""
-            let remote = engine.remoteFileContent(path, branch: branch, in: vault) ?? ""
-            return ConflictFile(path: path, localText: local, remoteText: remote)
-        }
+        conflicts = []
         conflictIndex = 0
-        mergeDraft = conflicts.first?.localText ?? ""
+        mergeDraft = ""
         showMergeEditor = false
-        showConflicts = !conflicts.isEmpty
+        showConflicts = false
+
+        conflictLoadGeneration &+= 1
+        let generation = conflictLoadGeneration
+        Task { [weak self] in
+            let loaded = (try? await Self.offMain { () -> [ConflictFile] in
+                guard let root = engine.repoRoot(vault) else { throw GitError.notARepository }
+                return paths.map { path in
+                    let local = (try? String(
+                        contentsOf: root.appendingPathComponent(path),
+                        encoding: .utf8
+                    )) ?? ""
+                    let remote = engine.remoteFileContent(path, branch: branch, in: vault) ?? ""
+                    return ConflictFile(path: path, localText: local, remoteText: remote)
+                }
+            }) ?? []
+
+            guard let self, self.conflictLoadGeneration == generation, self.vaultURL == vault,
+                  !loaded.isEmpty else { return }
+            self.conflicts = loaded
+            self.conflictIndex = 0
+            self.mergeDraft = loaded.first?.localText ?? ""
+            self.showMergeEditor = false
+            self.showConflicts = true
+        }
     }
 
     var allConflictsResolved: Bool {
@@ -2265,51 +2415,43 @@ final class AppModel: ObservableObject {
     func finishConflicts() {
         guard allConflictsResolved, let vault = vaultURL else { return }
         let engine = GitEngine(token: token)
-        guard let root = engine.repoRoot(vault) else { return }
-
-        for file in conflicts {
-            guard let text = file.finalText else { continue }
-            try? text.write(
-                to: root.appendingPathComponent(file.path),
-                atomically: true,
-                encoding: .utf8
-            )
-        }
-
         let branch = conflictBranch
         let pending = conflicts
-        Task {
+        Task { [weak self] in
             do {
-                _ = try await Self.offMain {
+                try await Self.offMain {
+                    guard let root = engine.repoRoot(vault) else { throw GitError.notARepository }
+                    for file in pending {
+                        guard let text = file.finalText else { continue }
+                        try? text.write(
+                            to: root.appendingPathComponent(file.path),
+                            atomically: true,
+                            encoding: .utf8
+                        )
+                    }
                     try engine.commitIfNeeded("merge: 解决同步冲突", in: vault)
-                }
-                // 用 ours 策略合并历史：冲突文件保留用户刚才选定的内容
-                let pull = try await Self.offMain {
-                    try engine.run(
+                    // 用 ours 策略合并历史：冲突文件保留用户刚才选定的内容
+                    let pull = try engine.run(
                         ["pull", "--no-rebase", "-X", "ours", "origin", branch],
                         in: vault,
                         network: true
                     )
+                    guard pull.ok else {
+                        throw GitError.command(GitEngine.friendlyMessage(for: pull))
+                    }
+                    let push = try engine.run(["push", "-u", "origin", branch], in: vault, network: true)
+                    guard push.ok else {
+                        throw GitError.command(GitEngine.friendlyMessage(for: push))
+                    }
                 }
-                guard pull.ok else {
-                    throw GitError.command(GitEngine.friendlyMessage(for: pull))
-                }
-                let push = try await Self.offMain {
-                    try engine.run(["push", "-u", "origin", branch], in: vault, network: true)
-                }
-                guard push.ok else {
-                    throw GitError.command(GitEngine.friendlyMessage(for: push))
-                }
-
-                await MainActor.run {
-                    showConflicts = false
-                    conflicts = []
-                    reloadNotes()
-                    loadSelected()
-                    syncState = .ok("冲突已解决并推送（\(pending.count) 个文件）")
-                }
+                guard let self, self.vaultURL == vault else { return }
+                self.showConflicts = false
+                self.conflicts = []
+                self.reloadNotes()
+                self.loadSelected()
+                self.syncState = .ok("冲突已解决并推送（\(pending.count) 个文件）")
             } catch {
-                alertMessage = "解决冲突后同步失败：\(error.localizedDescription)"
+                self?.alertMessage = "解决冲突后同步失败：\(error.localizedDescription)"
             }
         }
     }
@@ -2370,11 +2512,15 @@ final class AppModel: ObservableObject {
         guard panel.runModal() == .OK, let dir = panel.url else { return }
 
         let engine = GitEngine(token: token)
+        let clonedToken = token
         syncState = .running("正在克隆…")
         Task {
             do {
                 try await Self.offMain { try engine.clone(remote, into: dir) }
                 setVault(dir)
+                // 克隆用的仓库和 Token 归到这个新笔记库，之后切走再切回来还能继续同步
+                repoURLString = remote
+                token = clonedToken
                 syncState = .ok("已克隆")
             } catch {
                 syncState = .failed(error.localizedDescription)

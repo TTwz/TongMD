@@ -195,6 +195,11 @@ struct TongMDCommands: Commands {
             }
             .pickerStyle(.inline)
             Divider()
+            Button("全部展开文件夹") { model.expandAllFolders() }
+                .disabled(model.allFolders.isEmpty)
+            Button("全部收起文件夹") { model.collapseAllFolders() }
+                .disabled(model.allFolders.isEmpty)
+            Divider()
             Button(model.showOutline ? "隐藏大纲" : "显示大纲") { model.showOutline.toggle() }
                 .keyboardShortcut("o", modifiers: [.command, .shift])
                 .disabled(model.selection == nil)

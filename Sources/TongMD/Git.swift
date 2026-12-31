@@ -388,6 +388,12 @@ struct GitEngine: Sendable {
         process.standardOutput = outputHandle
         process.standardError = errorHandle
 
+        // 用 terminationHandler + 信号量等子进程退出，不用 waitUntilExit()。
+        // waitUntilExit() 会在当前线程跑 runloop：如果主线程正在等 git，runloop 里的
+        // 其它任务又调用 git，就会在同一线程上抢 execLock 造成死锁。
+        let finished = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in finished.signal() }
+
         do {
             try process.run()
         } catch {
@@ -398,17 +404,19 @@ struct GitEngine: Sendable {
             throw GitError.launch(error.localizedDescription)
         }
 
-        let deadline = Date().addingTimeInterval(timeout)
-        while process.isRunning, Date() < deadline {
-            usleep(20_000)
-        }
-        let timedOut = process.isRunning
+        let timedOut = finished.wait(timeout: .now() + timeout) == .timedOut
         if timedOut {
             process.terminate()
-            usleep(200_000)
-            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+            if finished.wait(timeout: .now() + 0.3) == .timedOut {
+                kill(process.processIdentifier, SIGKILL)
+                _ = finished.wait(timeout: .now() + 3)
+            }
         }
-        process.waitUntilExit()
+        if process.isRunning {
+            // 极端兜底（SIGKILL 后仍未退出）；正常情况下不会走到这里
+            process.waitUntilExit()
+        }
+        let status = process.terminationStatus
 
         try? outputHandle.close()
         try? errorHandle.close()
@@ -423,7 +431,7 @@ struct GitEngine: Sendable {
         }
 
         return GitResult(
-            code: process.terminationStatus,
+            code: status,
             output: String(decoding: output, as: UTF8.self),
             error: String(decoding: error, as: UTF8.self)
         )

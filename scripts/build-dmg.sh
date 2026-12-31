@@ -11,7 +11,8 @@ DMG="build/TongMD-${VERSION}.dmg"
 STAGE="build/dmg-stage"
 MOUNT="build/dmg-mount"
 
-./scripts/build-app.sh release
+# 正式安装包保持 TongMD.app / dev.tong.TongMD，不带本地验证版的 Dev 后缀
+./scripts/build-app.sh release --official
 
 echo "==> 准备磁盘映像内容"
 rm -rf "$STAGE"

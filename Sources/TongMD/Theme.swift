@@ -43,15 +43,6 @@ enum PaperTheme: String, CaseIterable, Identifiable {
         }
     }
 
-    /// 给 SwiftUI 的 `.preferredColorScheme` 用。
-    var preferredColorScheme: ColorScheme? {
-        switch self {
-        case .system: return nil
-        case .dark: return .dark
-        default: return .light
-        }
-    }
-
     var isDark: Bool { self == .dark }
 
     /// 设置页色块上的勾选颜色：深色底用白勾，浅色底用纸面正文色。

@@ -3,7 +3,7 @@ import AppKit
 import Foundation
 
 /// 开发期自检：不依赖 GUI，直接验证 git 同步层和 Markdown 渲染。
-/// 用法：`build/TongMD.app/Contents/MacOS/TongMD --self-test`（工作目录任意）
+/// 用法：`"build/TongMD Dev.app/Contents/MacOS/TongMD" --self-test`（工作目录任意）
 enum SelfTest {
 
     @MainActor
@@ -465,6 +465,10 @@ enum SelfTest {
             check("代码块里的不算", TagParser.tags(in: "```\n#不是\n```\n#是") == ["是"])
             check("标题不算", TagParser.tags(in: "# 标题\n正文 #标签") == ["标签"])
             check("重复只算一次", TagParser.tags(in: "#标签 #标签") == ["标签"])
+            check("十六进制颜色不算标签",
+                  TagParser.tags(in: "颜色 #FF7100、#fff、#11223344 和 #EB47FF") == [])
+            check("颜色码旁边的标签保留", TagParser.tags(in: "#FF7100 设计 #界面") == ["界面"])
+            check("四位数字年份仍算标签", TagParser.tags(in: "#2026 #1234 计划") == ["2026", "1234"])
 
             print("模糊匹配")
             check("子序列命中", FuzzyMatch.score("tmd", in: "TongMD 笔记") != nil)
@@ -492,9 +496,6 @@ enum SelfTest {
             backlinkModel.openNote(backlinkTarget)
             check("反向链接有上下文", backlinkModel.backlinks.first?.excerpt.contains("[[同步设计]]") == true)
             check("反向链接可定位", (backlinkModel.backlinks.first?.offset ?? -1) >= 0)
-
-            print("标签计数")
-            check("标签计入侧栏", backlinkModel.tagCounts.contains { $0.name == "知识库" && $0.count == 1 })
 
             print("补全浮层交互")
             let completionWindow = NSWindow(
@@ -594,6 +595,10 @@ enum SelfTest {
 
             let conflictModel = AppModel(temporaryVault: cloneA)
             conflictModel.beginConflictResolution(paths: ["a.md"], branch: "main")
+            let conflictDeadline = Date().addingTimeInterval(3)
+            while conflictModel.conflicts.isEmpty, Date() < conflictDeadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            }
             check("冲突面板有本地内容", conflictModel.conflicts.first?.localText == "local")
             check("冲突面板有远端内容", conflictModel.conflicts.first?.remoteText == "remote")
             conflictModel.resolveConflictUseRemote()
@@ -700,6 +705,118 @@ enum SelfTest {
             filterModel.searchText = "tag:不存在"
             check("标签无结果", filterModel.searchResults.isEmpty)
 
+            print("搜索文件夹")
+            let folderRoot = root.appendingPathComponent("folder-search-vault")
+            let designFolder = folderRoot.appendingPathComponent("2026/需求设计")
+            let designArchive = designFolder.appendingPathComponent("归档")
+            let otherFolder = folderRoot.appendingPathComponent("项目")
+            let assetsFolder = folderRoot.appendingPathComponent("assets")
+            for dir in [designFolder, designArchive, otherFolder, assetsFolder] {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+            try "# 待发布需求\n内容".write(
+                to: designFolder.appendingPathComponent("待发布需求.md"), atomically: true, encoding: .utf8)
+            try "归档内容".write(
+                to: designArchive.appendingPathComponent("旧需求.md"), atomically: true, encoding: .utf8)
+            try "另一个需求".write(
+                to: otherFolder.appendingPathComponent("计划.md"), atomically: true, encoding: .utf8)
+            try "根目录需求".write(
+                to: folderRoot.appendingPathComponent("需求总览.md"), atomically: true, encoding: .utf8)
+
+            // 自检里同时开着多个模型，给这个库单独指一个索引目录，避免别的模型的索引重建把它覆盖
+            let previousSearchConfig = TokenStore.directoryOverride
+            TokenStore.directoryOverride = root.appendingPathComponent("folder-search-config")
+            let folderModel = AppModel(temporaryVault: folderRoot)
+            let candidateFolders = folderModel.allFolders
+            let candidateNotes = folderModel.notes
+            let matchedFolders = SearchEngine.searchFolders("需求", in: candidateFolders, notes: candidateNotes)
+            check("能按名字搜到文件夹", matchedFolders.contains { $0.name == "需求设计" })
+            check("嵌套文件夹也在结果里", matchedFolders.contains { $0.relativePath == "2026/需求设计" })
+            check("文件夹笔记数含子目录", matchedFolders.first { $0.name == "需求设计" }?.noteCount == 2)
+            check("文件夹名命中排在路径命中前", matchedFolders.first?.name == "需求设计")
+            check("文件夹多关键词是 AND",
+                  SearchEngine.searchFolders("2026 归档", in: candidateFolders, notes: candidateNotes)
+                      .map(\.name) == ["归档"])
+            check("文件夹名大小写不敏感",
+                  SearchEngine.searchFolders("ASSETS", in: candidateFolders, notes: candidateNotes)
+                      .contains { $0.name == "assets" })
+            check("空关键词不返回文件夹",
+                  SearchEngine.searchFolders("   ", in: candidateFolders, notes: candidateNotes).isEmpty)
+
+            folderModel.searchText = "需求"
+            let folderDeadline = Date().addingTimeInterval(3)
+            while folderModel.folderSearchResults.isEmpty || folderModel.searchResults.isEmpty,
+                  Date() < folderDeadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            }
+            check("搜索框能搜到文件夹", folderModel.folderSearchResults.contains { $0.name == "需求设计" })
+            check("文件夹和笔记结果同时出现", !folderModel.searchResults.isEmpty)
+
+            folderModel.collapsedFolders = Set([
+                folderRoot.appendingPathComponent("2026"),
+                designFolder
+            ])
+            if let targetFolder = folderModel.folderSearchResults.first(where: { $0.name == "需求设计" }) {
+                folderModel.openFolderSearchResult(targetFolder)
+                check("点文件夹结果清空搜索并选中该文件夹",
+                      folderModel.searchText.isEmpty
+                      && folderModel.folderSearchResults.isEmpty
+                      && folderModel.sidebarSelection == [targetFolder.url])
+                check("点文件夹结果展开父目录和自身",
+                      folderModel.visibleNodes.contains { $0.node.url == targetFolder.url })
+                check("点文件夹结果请求侧栏滚动",
+                      folderModel.sidebarScrollURL == targetFolder.url && folderModel.sidebarScrollToken > 0)
+            } else {
+                check("找到可点击的文件夹结果", false)
+            }
+
+            // 点笔记搜索结果：打开笔记并在侧栏树里展开、选中、滚动
+            folderModel.collapsedFolders = Set([
+                folderRoot.appendingPathComponent("2026"),
+                designFolder
+            ])
+            folderModel.searchText = "待发布"
+            let noteDeadline = Date().addingTimeInterval(3)
+            while !folderModel.searchResults.contains(where: { $0.note.title == "待发布需求" }),
+                  Date() < noteDeadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            }
+            if let noteResult = folderModel.searchResults.first(where: { $0.note.title == "待发布需求" }) {
+                folderModel.openSearchResult(noteResult.note)
+                check("点笔记结果打开对应笔记", folderModel.selection == noteResult.note.url)
+                check("点笔记结果清空搜索",
+                      folderModel.searchText.isEmpty && folderModel.searchResults.isEmpty)
+                check("点笔记结果在侧栏选中并展开上级",
+                      folderModel.sidebarSelection == [noteResult.note.url]
+                      && folderModel.visibleNodes.contains { $0.node.url == noteResult.note.url })
+                check("点笔记结果请求侧栏滚动", folderModel.sidebarScrollURL == noteResult.note.url)
+                check("侧栏滚动请求只消费一次",
+                      folderModel.takeSidebarScrollTarget() == noteResult.note.url
+                      && folderModel.takeSidebarScrollTarget() == nil)
+            } else {
+                check("找到可点击的笔记结果", false)
+            }
+
+            folderModel.expandAllFolders()
+            check("全部展开清空折叠", folderModel.collapsedFolders.isEmpty)
+            folderModel.collapseAllFolders()
+            check("全部收起折叠所有文件夹",
+                  folderModel.collapsedFolders == Set(folderModel.allFolders.map(\.url)))
+            check("全部收起后嵌套目录不可见",
+                  !folderModel.visibleNodes.contains { $0.node.relativePath == "2026/需求设计" })
+            folderModel.expandAllFolders()
+            check("全部展开后嵌套目录可见",
+                  folderModel.visibleNodes.contains { $0.node.relativePath == "2026/需求设计" })
+
+            folderModel.searchText = "tag:知识库 需求"
+            let operatorDeadline = Date().addingTimeInterval(1)
+            while folderModel.isSearching, Date() < operatorDeadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            }
+            check("带过滤操作符时不搜文件夹", folderModel.folderSearchResults.isEmpty)
+            folderModel.searchText = ""
+            TokenStore.directoryOverride = previousSearchConfig
+
             let exportedHTML = Markdown.document(
                 from: "| a | b |\n| --- | --- |\n| 1 | 2 |",
                 baseDirectory: nil
@@ -727,6 +844,10 @@ enum SelfTest {
 
             let histModel = AppModel(temporaryVault: histRepo)
             histModel.openHistory()
+            let openDeadline = Date().addingTimeInterval(3)
+            while !(histModel.showHistory && histModel.historyEntries.count == 2), Date() < openDeadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            }
             check("模型能打开历史", histModel.showHistory && histModel.historyEntries.count == 2)
             let previewDeadline = Date().addingTimeInterval(3)
             while histModel.historyPreview.isEmpty, Date() < previewDeadline {
@@ -742,6 +863,11 @@ enum SelfTest {
             check("预览旧版本", histModel.historyPreview.contains("第一版"))
 
             histModel.restoreSelectedVersion()
+            let restoreDeadline = Date().addingTimeInterval(3)
+            while (try? String(contentsOf: histNote, encoding: .utf8)) != "第一版",
+                  Date() < restoreDeadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            }
             check("恢复后文件已覆盖", (try? String(contentsOf: histNote, encoding: .utf8)) == "第一版")
 
             let otherHistNote = histRepo.appendingPathComponent("b.md")
@@ -749,6 +875,11 @@ enum SelfTest {
             _ = try histGit.run(["add", "-A"], in: histRepo)
             _ = try histGit.run(["-c", "user.name=T", "-c", "user.email=t@t", "commit", "-m", "b1"], in: histRepo)
             histModel.openHistory(for: otherHistNote)
+            let otherDeadline = Date().addingTimeInterval(3)
+            while !(histModel.historyNoteURL == otherHistNote && histModel.historyEntries.count == 1),
+                  Date() < otherDeadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            }
             check("右键可查看指定笔记历史",
                   histModel.historyNoteURL == otherHistNote && histModel.historyEntries.count == 1)
 
@@ -799,11 +930,6 @@ enum SelfTest {
             copyBoard.clearContents()
             taskModel.copyCode("let x = 1", to: copyBoard)
             check("复制代码写入剪贴板", copyBoard.string(forType: .string) == "let x = 1")
-
-            taskModel.activeTag = "项目"
-            check("标签过滤出笔记", taskModel.taggedNotes.map(\.title) == ["另一篇"])
-            taskModel.activeTag = nil
-            check("清除标签后为空", taskModel.taggedNotes.isEmpty)
 
             print("快速切换")
             taskModel.quickQuery = "另一"
@@ -1125,7 +1251,104 @@ enum SelfTest {
             switchModel.openRecentVault("/nonexistent/tongmd-vault")
             check("不存在的最近路径给出提示", switchModel.alertMessage != nil)
 
+            print("按笔记库的 GitHub 配置")
+            let ghSuiteName = "tongmd.selftest.github.\(UUID().uuidString)"
+            let ghDefaults = UserDefaults(suiteName: ghSuiteName)!
+            let previousTokenDir = TokenStore.directoryOverride
+            TokenStore.directoryOverride = root.appendingPathComponent("gh-config")
+            let ghA = root.appendingPathComponent("gh-vault-a")
+            let ghB = root.appendingPathComponent("gh-vault-b")
+            try FileManager.default.createDirectory(at: ghA, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: ghB, withIntermediateDirectories: true)
+            try "# A\n".write(to: ghA.appendingPathComponent("a.md"), atomically: true, encoding: .utf8)
+            try "# B\n".write(to: ghB.appendingPathComponent("b.md"), atomically: true, encoding: .utf8)
+
+            // 普通启动（非临时库）走真实的持久化路径
+            ghDefaults.set(ghA.path, forKey: "vaultPath")
+            let ghModel = AppModel(defaults: ghDefaults)
+            check("初始库配置为空", ghModel.vaultURL?.path == ghA.path
+                  && ghModel.repoURLString.isEmpty && ghModel.token.isEmpty)
+            let tokenA = "github_pat_aaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            let tokenB = "github_pat_bbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            ghModel.repoURLString = "https://github.com/team/notes-a.git"
+            ghModel.token = tokenA
+            check("当前库的仓库地址已记录", ghModel.githubRepoLabel(forVaultPath: ghA.path) == "team/notes-a")
+            let ghPermissions = (try? FileManager.default.attributesOfItem(
+                atPath: TokenStore.fileURL.path
+            ))?[.posixPermissions] as? Int
+            check("Token 按库写入且权限 600",
+                  TokenStore.load(vault: ghA.path) == tokenA && ghPermissions == 0o600)
+            check("旧版全局 Token 没有被改写", TokenStore.load().isEmpty)
+
+            ghModel.setVault(ghB)
+            check("切到新库后仓库地址与 Token 都是空的",
+                  ghModel.repoURLString.isEmpty && ghModel.token.isEmpty)
+            ghModel.repoURLString = "git@github.com:team/notes-b.git"
+            ghModel.token = tokenB
+            check("第二个库的配置独立保存", TokenStore.load(vault: ghB.path) == tokenB
+                  && ghModel.githubRepoLabel(forVaultPath: ghB.path) == "team/notes-b")
+
+            ghModel.openRecentVault(ghA.path)
+            check("切回第一个库恢复它的配置",
+                  ghModel.repoURLString == "https://github.com/team/notes-a.git"
+                  && ghModel.token == tokenA
+                  && ghModel.githubRepoLabel(forVaultPath: ghA.path) == "team/notes-a")
+            check("第二个库的配置还在", ghModel.githubRepoLabel(forVaultPath: ghB.path) == "team/notes-b")
+            ghModel.goBackVault()
+            check("返回上一个库也切回对应配置",
+                  ghModel.token == tokenB && ghModel.repoURLString.contains("notes-b"))
+
+            let ghReloaded = AppModel(defaults: ghDefaults)
+            check("重启后恢复上次库的 GitHub 配置", ghReloaded.vaultURL?.path == ghB.path
+                  && ghReloaded.token == tokenB && ghReloaded.repoURLString.contains("notes-b"))
+            ghReloaded.openRecentVault(ghA.path)
+            check("重启后切库仍能拿到各自 Token", ghReloaded.token == tokenA)
+
+            // 旧版全局配置首次升级迁移到当前库，不串给新库
+            let legacySuiteName = "tongmd.selftest.legacy.\(UUID().uuidString)"
+            let legacyDefaults = UserDefaults(suiteName: legacySuiteName)!
+            let ghLegacyA = root.appendingPathComponent("gh-legacy-a")
+            let ghLegacyB = root.appendingPathComponent("gh-legacy-b")
+            try FileManager.default.createDirectory(at: ghLegacyA, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: ghLegacyB, withIntermediateDirectories: true)
+            legacyDefaults.set(ghLegacyA.path, forKey: "vaultPath")
+            legacyDefaults.set("https://github.com/team/legacy-notes.git", forKey: "repoURL")
+            let legacyToken = "github_pat_legaccccccccccccccccccccccccc"
+            _ = TokenStore.save(legacyToken)
+            let legacyModel = AppModel(defaults: legacyDefaults)
+            check("旧版仓库地址迁移到当前库",
+                  legacyModel.repoURLString.contains("legacy-notes")
+                  && legacyModel.githubRepoLabel(forVaultPath: ghLegacyA.path) == "team/legacy-notes")
+            check("旧版 Token 迁移到当前库", legacyModel.token == legacyToken
+                  && TokenStore.load(vault: ghLegacyA.path) == legacyToken)
+            legacyModel.setVault(ghLegacyB)
+            check("新库不会继承旧版配置", legacyModel.repoURLString.isEmpty && legacyModel.token.isEmpty)
+
+            // 还没选库时在设置页预填的配置，跟着第一个库走
+            let carrySuiteName = "tongmd.selftest.carry.\(UUID().uuidString)"
+            let carryDefaults = UserDefaults(suiteName: carrySuiteName)!
+            let ghCarry = root.appendingPathComponent("gh-carry")
+            try FileManager.default.createDirectory(at: ghCarry, withIntermediateDirectories: true)
+            let carryToken = "github_pat_carryyyyyyyyyyyyyyyyyyyyyyyyy"
+            let carryModel = AppModel(defaults: carryDefaults)
+            carryModel.repoURLString = "https://github.com/team/carry-notes.git"
+            carryModel.token = carryToken
+            carryModel.setVault(ghCarry)
+            check("预填配置跟着第一个库走", carryModel.repoURLString.contains("carry-notes")
+                  && carryModel.token == carryToken
+                  && TokenStore.load(vault: ghCarry.path) == carryToken)
+            carryDefaults.removePersistentDomain(forName: carrySuiteName)
+
+            ghDefaults.removePersistentDomain(forName: ghSuiteName)
+            legacyDefaults.removePersistentDomain(forName: legacySuiteName)
+            TokenStore.directoryOverride = previousTokenDir
+
             print("Git")
+            let timeoutStart = Date()
+            let timeoutResult = try GitEngine.exec(["/bin/sleep", "5"], cwd: root, timeout: 0.3)
+            check("超时会终止子进程",
+                  timeoutResult.code == 124 && Date().timeIntervalSince(timeoutStart) < 3)
+
             let git = GitEngine(token: "")
             let probeBare = root.appendingPathComponent("probe.git")
             _ = try git.run(["init", "--bare", "-b", "main", probeBare.lastPathComponent], in: root)

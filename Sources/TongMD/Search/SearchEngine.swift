@@ -9,6 +9,18 @@ struct SearchResult: Identifiable, Sendable {
     var id: URL { note.url }
 }
 
+/// 搜索里命中的文件夹结果（按名字/路径匹配，不进全文索引）
+struct FolderSearchResult: Identifiable, Sendable, Equatable {
+    let url: URL
+    let name: String
+    let relativePath: String
+    /// 文件夹里（含子目录）的笔记数量
+    let noteCount: Int
+    let score: Int
+
+    var id: URL { url }
+}
+
 /// 内存全文检索。
 ///
 /// 为什么不用 FTS5：中文分词才是一等公民。`unicode61` 不分中文词，`trigram` 又要求
@@ -76,6 +88,47 @@ enum SearchEngine {
         return results.sorted {
             $0.score == $1.score
                 ? $0.note.relativePath.localizedStandardCompare($1.note.relativePath) == .orderedAscending
+                : $0.score > $1.score
+        }
+    }
+
+    /// 文件夹按名称/相对路径匹配：关键词 AND、不区分大小写；名字命中权重高于路径。
+    static func searchFolders(
+        _ query: String,
+        in folders: [VaultNode],
+        notes: [Note]
+    ) -> [FolderSearchResult] {
+        let keywords = terms(from: query).map { $0.lowercased() }
+        guard !keywords.isEmpty else { return [] }
+
+        var results: [FolderSearchResult] = []
+        for folder in folders where folder.isDirectory {
+            let name = folder.name.lowercased()
+            let path = folder.relativePath.lowercased()
+            guard keywords.allSatisfy({ path.contains($0) }) else { continue }
+
+            var score = 0
+            for keyword in keywords {
+                if name.contains(keyword) { score += 50 }
+                if path.contains(keyword) { score += 10 }
+            }
+
+            let prefix = path + "/"
+            let noteCount = notes.reduce(0) { count, note in
+                count + (note.relativePath.lowercased().hasPrefix(prefix) ? 1 : 0)
+            }
+            results.append(FolderSearchResult(
+                url: folder.url,
+                name: folder.name,
+                relativePath: folder.relativePath,
+                noteCount: noteCount,
+                score: score
+            ))
+        }
+
+        return results.sorted {
+            $0.score == $1.score
+                ? $0.relativePath.localizedStandardCompare($1.relativePath) == .orderedAscending
                 : $0.score > $1.score
         }
     }
