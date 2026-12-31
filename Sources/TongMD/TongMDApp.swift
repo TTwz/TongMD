@@ -110,6 +110,26 @@ struct TongMDCommands: Commands {
                 .keyboardShortcut("n", modifiers: .command)
             Button("打开笔记库…") { model.pickVaultFolder() }
                 .keyboardShortcut("o", modifiers: .command)
+            Button("返回上一个笔记库") { model.goBackVault() }
+                .keyboardShortcut("[", modifiers: [.command, .shift])
+                .disabled(!model.canGoBackVault)
+            Menu("最近打开的笔记库") {
+                if model.recentVaults.isEmpty {
+                    Text("暂无")
+                } else {
+                    ForEach(model.recentVaults, id: \.self) { path in
+                        Button {
+                            model.openRecentVault(path)
+                        } label: {
+                            if path == model.vaultPath {
+                                Label((path as NSString).abbreviatingWithTildeInPath, systemImage: "checkmark")
+                            } else {
+                                Text((path as NSString).abbreviatingWithTildeInPath)
+                            }
+                        }
+                    }
+                }
+            }
             Button("新建文本文件") { model.createNote(fileExtension: "txt") }
                 .keyboardShortcut("n", modifiers: [.command, .option])
             Button("新建 SQL 文件") { model.createNote(fileExtension: "sql") }

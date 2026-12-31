@@ -9,6 +9,7 @@ final class AppModel: ObservableObject {
     private enum Keys {
         static let repo = "repoURL"
         static let vault = "vaultPath"
+        static let recentVaults = "recentVaults"
         static let autoCommit = "autoCommit"
         static let autoSync = "autoSync"
         static let dailyTemplate = "dailyTemplate"
@@ -77,6 +78,11 @@ final class AppModel: ObservableObject {
             }
         }
     }
+    /// 最近打开过的笔记库（绝对路径，最新在前）；`--vault` 启动的临时库只记在内存里
+    @Published private(set) var recentVaults: [String] = []
+    /// 笔记库切换的返回栈（内存态）：返回上一个笔记库时用
+    @Published private(set) var vaultBackStack: [String] = []
+    var canGoBackVault: Bool { !vaultBackStack.isEmpty }
 
     // MARK: - 笔记
 
@@ -257,6 +263,8 @@ final class AppModel: ObservableObject {
     private var previewTask: Task<Void, Never>?
     private var commitTask: Task<Void, Never>?
     private var loadedMTime: Date?
+    /// `text` 当前对应的文件；切笔记/切库时先把它写回这个 URL，而不是新选中的文件
+    private var loadedURL: URL?
     private var isCommitting = false
     /// 全文搜索用的正文缓存：mtime 没变就不重读
     private var contentCache: [URL: (mtime: Date?, text: String)] = [:]
@@ -339,6 +347,7 @@ final class AppModel: ObservableObject {
         if let launchVault, FileManager.default.fileExists(atPath: launchVault.path) {
             transientVault = true
             vaultPath = launchVault.path
+            rememberRecentVault(launchVault.path)
             reloadNotes()
             selection = notes.first?.url
             refreshBranch()
@@ -346,8 +355,15 @@ final class AppModel: ObservableObject {
             return
         }
 
+        var storedRecents: [String] = []
+        for path in defaults.stringArray(forKey: Keys.recentVaults) ?? []
+        where !storedRecents.contains(path) && FileManager.default.fileExists(atPath: path) {
+            storedRecents.append(path)
+        }
+        recentVaults = storedRecents
         if let path = defaults.string(forKey: Keys.vault),
            FileManager.default.fileExists(atPath: path) {
+            rememberRecentVault(path)
             vaultPath = path
             reloadNotes()
             selection = notes.first?.url
@@ -362,12 +378,73 @@ final class AppModel: ObservableObject {
 
     // MARK: - 笔记库
 
-    func setVault(_ url: URL) {
-        vaultPath = url.path
+    private static let maxRecentVaults = 10
+
+    func setVault(_ url: URL, recordHistory: Bool = true) {
+        let target = url.standardizedFileURL
+        let changing = vaultPath != target.path
+        if changing {
+            // 先把当前笔记还没落定的输入写回它自己的文件，再切库
+            flushPendingSave()
+        }
+        if changing, recordHistory, let current = vaultPath, current != target.path,
+           vaultBackStack.last != current {
+            vaultBackStack.append(current)
+        }
+        rememberRecentVault(target.path)
+        if changing {
+            // 旧库的标签页、选区和导航历史都不应该带进新库
+            openTabs = []
+            sidebarSelection = []
+            navigationHistory = []
+            collapsedFolders = []
+            selectedAttachment = nil
+            activeTag = nil
+            brokenLinks = []
+            pendingWikiLink = nil
+            pendingScrollRange = nil
+            searchText = ""
+        }
+        vaultPath = target.path
         reloadNotes()
         selection = notes.first?.url
         refreshBranch()
         startWatching()
+    }
+
+    /// 记住打开过的笔记库（最新在前，最多 10 个）；--vault 启动的临时库只记在内存里
+    private func rememberRecentVault(_ path: String) {
+        let normalized = URL(fileURLWithPath: path).standardizedFileURL.path
+        recentVaults.removeAll { $0 == normalized }
+        recentVaults.insert(normalized, at: 0)
+        if recentVaults.count > Self.maxRecentVaults {
+            recentVaults.removeLast(recentVaults.count - Self.maxRecentVaults)
+        }
+        guard !transientVault else { return }
+        defaults.set(recentVaults, forKey: Keys.recentVaults)
+    }
+
+    /// 从「最近打开的笔记库」或菜单切回某个库
+    func openRecentVault(_ path: String) {
+        let normalized = URL(fileURLWithPath: path).standardizedFileURL.path
+        guard FileManager.default.fileExists(atPath: normalized) else {
+            recentVaults.removeAll { $0 == normalized }
+            if !transientVault { defaults.set(recentVaults, forKey: Keys.recentVaults) }
+            alertMessage = "这个笔记库文件夹已经不存在了：\(normalized)"
+            return
+        }
+        guard normalized != vaultPath else { return }
+        setVault(URL(fileURLWithPath: normalized))
+    }
+
+    /// 返回上一个笔记库（⇧⌘[）
+    func goBackVault() {
+        while let previous = vaultBackStack.popLast() {
+            if previous != vaultPath, FileManager.default.fileExists(atPath: previous) {
+                setVault(URL(fileURLWithPath: previous), recordHistory: false)
+                return
+            }
+        }
     }
 
     private func openSearchIndexIfNeeded() {
@@ -416,6 +493,8 @@ final class AppModel: ObservableObject {
         panel.prompt = "选择笔记库"
         panel.message = "选一个装 md 文件的文件夹（可以是已有的 git 仓库）"
         if panel.runModal() == .OK, let url = panel.url {
+            // 用户显式选的库要记住，即使这次是用 --vault 启动的
+            transientVault = false
             setVault(url)
         }
     }
@@ -1536,12 +1615,14 @@ final class AppModel: ObservableObject {
             previewBody = ""
             isDirty = false
             loadedMTime = nil
+            loadedURL = nil
             return
         }
         text = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
         activeOutlineOffset = nil
         isDirty = false
         loadedMTime = Self.modificationDate(of: url)
+        loadedURL = url
         contentCache[url] = (loadedMTime, text)
         renderPreview(url: url, source: text)
         updateBacklinks()
@@ -1560,7 +1641,7 @@ final class AppModel: ObservableObject {
 
     func saveNow() {
         saveTask?.cancel()
-        guard let url = selection, isDirty else { return }
+        guard let url = loadedURL ?? selection, isDirty else { return }
         do {
             try text.write(to: url, atomically: true, encoding: .utf8)
             isDirty = false
@@ -1805,18 +1886,17 @@ final class AppModel: ObservableObject {
     // MARK: - 自动提交
 
     private func scheduleAutoCommit() {
-        guard autoCommit, vaultURL != nil else { return }
+        guard autoCommit, let vault = vaultURL else { return }
         commitTask?.cancel()
         commitTask = Task { [weak self] in
             // 8 秒：连续写作期间不要反复起 git 进程
             try? await Task.sleep(nanoseconds: 8_000_000_000)
             guard !Task.isCancelled else { return }
-            await self?.commitLocally()
+            await self?.commitLocally(in: vault)
         }
     }
 
-    private func commitLocally() async {
-        guard let vault = vaultURL else { return }
+    private func commitLocally(in vault: URL) async {
         guard !isCommitting else { return }
         isCommitting = true
         defer { isCommitting = false }
@@ -2055,13 +2135,14 @@ final class AppModel: ObservableObject {
     // MARK: - 自动同步
 
     private func scheduleAutoSync() {
-        guard autoSync else { return }
+        guard autoSync, let vault = vaultURL else { return }
         autoSyncTask?.cancel()
         autoSyncTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 8_000_000_000)
             guard !Task.isCancelled, let self else { return }
             guard !self.isBusy, !self.token.trimmed.isEmpty else { return }
-            guard let vault = self.vaultURL else { return }
+            // 等待期间切了库：这次自动同步作废，别把新库推到旧库的远端
+            guard self.vaultURL == vault else { return }
             let engine = GitEngine(token: self.token)
             guard engine.isRepository(vault), engine.remoteURL(vault) != nil else { return }
             self.sync(silent: true)

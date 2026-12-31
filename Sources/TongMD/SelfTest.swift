@@ -1070,6 +1070,61 @@ enum SelfTest {
             bigStats.bytes = 120 * 1024 * 1024
             check("超过 100MB 触发提示", bigStats.isLarge)
 
+            print("切换笔记库与标签页")
+            let switchA = root.appendingPathComponent("switch-a")
+            let switchB = root.appendingPathComponent("switch-b")
+            try FileManager.default.createDirectory(at: switchA, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: switchB, withIntermediateDirectories: true)
+            let swA1 = switchA.appendingPathComponent("a1.md")
+            let swA2 = switchA.appendingPathComponent("a2.md")
+            let swB1 = switchB.appendingPathComponent("b1.md")
+            try "A1 原文\n".write(to: swA1, atomically: true, encoding: .utf8)
+            try "A2 原文\n".write(to: swA2, atomically: true, encoding: .utf8)
+            try "B1 原文\n".write(to: swB1, atomically: true, encoding: .utf8)
+
+            let switchModel = AppModel(temporaryVault: switchA)
+            switchModel.openNote(swA1)
+            switchModel.textChanged("A1 未保存的新内容")
+            check("输入后处于未保存状态", switchModel.isDirty)
+            switchModel.openNote(swA2)
+            let swA1Text = (try? String(contentsOf: swA1, encoding: .utf8)) ?? ""
+            let swA2Text = (try? String(contentsOf: swA2, encoding: .utf8)) ?? ""
+            check("切笔记前保存到原文件", swA1Text.contains("A1 未保存的新内容"))
+            check("不会覆盖点开的新笔记", swA2Text.contains("A2 原文"))
+            check("新笔记正常显示", switchModel.text.contains("A2 原文"))
+
+            switchModel.openNote(swA1)
+            switchModel.openWikiLink("a2")
+            check("双链跳转有返回历史", switchModel.canGoBack)
+            switchModel.openNote(swA1)
+            switchModel.textChanged("A1 切库前未保存")
+            check("切库前仍处于未保存状态", switchModel.isDirty)
+            switchModel.setVault(switchB)
+            let swA1AfterVault = (try? String(contentsOf: swA1, encoding: .utf8)) ?? ""
+            let swB1Text = (try? String(contentsOf: swB1, encoding: .utf8)) ?? ""
+            check("切库前把改动写回旧库", swA1AfterVault.contains("A1 切库前未保存"))
+            check("新库首篇不受影响", swB1Text.contains("B1 原文"))
+            check("切库后打开新库第一篇", switchModel.selection == swB1)
+            check("切库后清空旧标签页", switchModel.openTabs.isEmpty)
+            check("切库后清空旧笔记导航历史", !switchModel.canGoBack)
+            check("最近列表最新在前", switchModel.recentVaults == [switchB.path, switchA.path])
+            check("最近列表不重复", Set(switchModel.recentVaults).count == switchModel.recentVaults.count)
+            switchModel.openNote(swB1)
+            check("切库后可打开新库笔记", switchModel.openTabs == [swB1])
+
+            check("可以返回上一个笔记库", switchModel.canGoBackVault)
+            switchModel.goBackVault()
+            check("返回旧库", switchModel.vaultURL?.path == switchA.path)
+            check("返回后打开旧库第一篇", switchModel.selection == swA1)
+            check("返回后最近列表置顶", switchModel.recentVaults.first == switchA.path
+                  && switchModel.recentVaults.contains(switchB.path))
+            check("返回后清空新库标签页", switchModel.openTabs.isEmpty)
+            check("返回栈空后不能再返回", !switchModel.canGoBackVault)
+            switchModel.openRecentVault(switchB.path)
+            check("从最近列表切换", switchModel.vaultURL?.path == switchB.path && switchModel.selection == swB1)
+            switchModel.openRecentVault("/nonexistent/tongmd-vault")
+            check("不存在的最近路径给出提示", switchModel.alertMessage != nil)
+
             print("Git")
             let git = GitEngine(token: "")
             let probeBare = root.appendingPathComponent("probe.git")
