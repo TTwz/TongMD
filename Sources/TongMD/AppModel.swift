@@ -2429,7 +2429,7 @@ final class AppModel: ObservableObject {
                             encoding: .utf8
                         )
                     }
-                    try engine.commitIfNeeded("merge: 解决同步冲突", in: vault)
+                    _ = try engine.commitIfNeeded("merge: 解决同步冲突", in: vault)
                     // 用 ours 策略合并历史：冲突文件保留用户刚才选定的内容
                     let pull = try engine.run(
                         ["pull", "--no-rebase", "-X", "ours", "origin", branch],
